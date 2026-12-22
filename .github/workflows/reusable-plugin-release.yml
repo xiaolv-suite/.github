@@ -1,0 +1,504 @@
+# Reusable Release workflow for Xiaolv Suite SiYuan plugins (WP-08 Stage 1).
+#
+# Caller contract:
+#   permissions:
+#     contents: write
+#   jobs:
+#     release:
+#       uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-release.yml@main
+#
+# Key guarantees:
+# - Unconditional SiYuan Bazaar hard gate (scripts/bazaar-release-preflight.mjs);
+#   NO skip input is exposed.
+# - Strict 3-segment CalVer/semver tag validation (rejects 4-segment tags like v2026.12.34.1).
+# - Single build before checks/tests/preflight (fixes exam double-build; preserves EN-06).
+# - Uses SHA-pinned ncipollo/release-action (replaces softprops/action-gh-release).
+# - All actions are pinned to verified 40-char commit SHAs; runner pinned to ubuntu-24.04.
+# - All workflow_call inputs passed via env: (never interpolated directly inside run:).
+# - Input count <= 25 (GitHub Actions workflow_call hard limit); currently 21.
+name: Reusable Plugin Release
+
+on:
+  workflow_call:
+    inputs:
+      plugin-name:
+        description: "Display label used in generated summary release notes."
+        required: false
+        type: string
+        default: ""
+      node-version:
+        description: "Node.js version passed to actions/setup-node."
+        required: false
+        type: string
+        default: "24"
+      tz:
+        description: "TZ environment variable for build and verification."
+        required: false
+        type: string
+        default: "UTC"
+      browser-mode:
+        description: "Browser setup mode: none | playwright | playwright-core | setup-chrome."
+        required: false
+        type: string
+        default: "none"
+      chromium-wrapper:
+        description: "Create a no-sandbox Chromium wrapper and export BROWSER_PATH (playwright mode)."
+        required: false
+        type: boolean
+        default: false
+      browser-env-var:
+        description: "Optional env var name to receive setup-chrome executable path (e.g. LVCT_TEST_BROWSER)."
+        required: false
+        type: string
+        default: ""
+      install-cjk-fonts:
+        description: "Install fonts-noto-cjk for GH5 browser font parity."
+        required: false
+        type: boolean
+        default: false
+      cjk-evidence-script:
+        description: "Optional GH5 font evidence script path."
+        required: false
+        type: string
+        default: ""
+      build-command:
+        description: "Single build command executed before bazaar preflight and checks."
+        required: false
+        type: string
+        default: "pnpm run build"
+      zip-from-dist:
+        description: "When true, pack dist/ into package.zip (excluding dotfiles) after build-command."
+        required: false
+        type: boolean
+        default: false
+      checksum-mode:
+        description: "Checksum sidecar mode: sidecar (package.zip.sha256) | sha256sums (SHA256SUMS) | bare-hex (64-hex package.zip.sha256) | skip."
+        required: false
+        type: string
+        default: "sidecar"
+      bundle-budget-command:
+        description: "Bundle budget gate command executed after build (empty to skip)."
+        required: false
+        type: string
+        default: "pnpm run check:bundle"
+      verify-commands:
+        description: "Multiline verification commands executed AFTER build & bazaar preflight (EN-06 order)."
+        required: false
+        type: string
+        default: |-
+          pnpm run check
+          pnpm test
+      post-verify-commands:
+        description: "Optional multiline post-verify commands (check:package, check:release, verify:package, smoke, etc.)."
+        required: false
+        type: string
+        default: ""
+      run-provenance:
+        description: "Run GH2 scripts/release-provenance.mjs record/verify and upload .artifacts/release-provenance.json."
+        required: false
+        type: boolean
+        default: false
+      verify-tag-on-main:
+        description: "Verify the release tag commit is reachable from origin/main."
+        required: false
+        type: boolean
+        default: true
+      verify-archive-layout:
+        description: "Verify package.zip is non-empty, contains root plugin.json + index.js, and rejects asset/ or dotfiles."
+        required: false
+        type: boolean
+        default: true
+      release-notes-mode:
+        description: "Release notes mode: generated | script | changelog | summary."
+        required: false
+        type: string
+        default: "generated"
+      release-notes-script:
+        description: "Script command writing body output to GITHUB_OUTPUT (used when release-notes-mode == script)."
+        required: false
+        type: string
+        default: ""
+      extra-release-assets:
+        description: "Optional comma-separated extra asset paths uploaded alongside package.zip and checksum file."
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: "Timeout in minutes for the release job."
+        required: false
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Gate & Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: write
+    env:
+      TZ: ${{ inputs.tz }}
+    steps:
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Full history + tags required for GH2 tag<->commit check and origin/main ancestry check.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag format and ancestry
+        shell: bash
+        env:
+          VERIFY_TAG_ON_MAIN: ${{ inputs.verify-tag-on-main }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. SiYuan Bazaar requires strict 3-segment semver/CalVer (vYYYY.M.N); 4-segment tags are forbidden."
+            exit 1
+          fi
+          if [[ "$VERIFY_TAG_ON_MAIN" == "true" ]]; then
+            if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+              echo "::error::origin/main ref not available for ancestry check."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+              echo "::error::Release tag commit (${GITHUB_SHA}) is not reachable from origin/main."
+              exit 1
+            fi
+          fi
+          echo "Tag format validated: ${GITHUB_REF_NAME}"
+
+      - name: Setup pnpm
+        # v6.1.0 (supports pnpm v12; reads package.json packageManager as single source of truth)
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        # v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ inputs.node-version }}
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+
+      - name: Validate manifest versions match tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          package_version="$(node -p "require('./package.json').version")"
+          plugin_version="$(node -p "require('./plugin.json').version")"
+          if [[ "$tag_version" != "$package_version" ]]; then
+            echo "::error::Tag version (${tag_version}) does not match package.json (${package_version})."
+            exit 1
+          fi
+          if [[ "$tag_version" != "$plugin_version" ]]; then
+            echo "::error::Tag version (${tag_version}) does not match plugin.json (${plugin_version})."
+            exit 1
+          fi
+          echo "Manifest versions validated: ${tag_version}"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set up Playwright Chromium
+        if: inputs.browser-mode == 'playwright'
+        shell: bash
+        env:
+          USE_WRAPPER: ${{ inputs.chromium-wrapper }}
+        run: |
+          set -euo pipefail
+          pnpm exec playwright install --with-deps chromium
+          if [[ "$USE_WRAPPER" == "true" ]]; then
+            browser_path="$(node -e "process.stdout.write(require('@playwright/test').chromium.executablePath())")"
+            test -x "$browser_path"
+            wrapper_path="$RUNNER_TEMP/chromium-wrapper"
+            printf '#!/usr/bin/env bash\nexec "%s" --no-sandbox --disable-dev-shm-usage --disable-background-networking --no-default-browser-check --disable-component-update "$@"\n' "$browser_path" > "$wrapper_path"
+            chmod +x "$wrapper_path"
+            printf 'BROWSER_PATH=%s\n' "$wrapper_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up playwright-core Chromium
+        if: inputs.browser-mode == 'playwright-core'
+        run: pnpm exec playwright-core install --with-deps chromium
+
+      - name: Set up Chrome
+        if: inputs.browser-mode == 'setup-chrome'
+        id: chrome
+        # v2.2.0 (replaces floating @v2)
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
+        with:
+          install-dependencies: true
+
+      - name: Export setup-chrome path env var
+        if: inputs.browser-mode == 'setup-chrome' && inputs.browser-env-var != ''
+        shell: bash
+        env:
+          ENV_VAR_NAME: ${{ inputs.browser-env-var }}
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ENV_VAR_NAME" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+            echo "Invalid browser-env-var name: $ENV_VAR_NAME" >&2
+            exit 1
+          fi
+          printf '%s=%s\n' "$ENV_VAR_NAME" "$CHROME_PATH" >> "$GITHUB_ENV"
+
+      - name: Install Noto CJK fonts (GH5 browser font parity)
+        if: inputs.install-cjk-fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Record CJK font evidence (GH5)
+        if: inputs.cjk-evidence-script != ''
+        shell: bash
+        env:
+          EVIDENCE_SCRIPT: ${{ inputs.cjk-evidence-script }}
+        run: |
+          set -euo pipefail
+          node "$EVIDENCE_SCRIPT"
+
+      - name: Upload CJK font evidence (GH5)
+        if: always() && inputs.cjk-evidence-script != ''
+        # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gh5-font-evidence
+          path: ${{ runner.temp }}/gh5-font-evidence
+          retention-days: 7
+
+      # Build ONCE strictly before Bazaar preflight, budget checks, and tests (EN-06).
+      - name: Build production package
+        shell: bash
+        env:
+          BUILD_CMD: ${{ inputs.build-command }}
+          ZIP_FROM_DIST: ${{ inputs.zip-from-dist }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$BUILD_CMD"
+          if [[ "$ZIP_FROM_DIST" == "true" ]]; then
+            rm -f package.zip
+            (cd dist && zip -r ../package.zip . -x '.*' '*/.*')
+          fi
+          test -s package.zip
+
+      - name: Verify release archive layout
+        if: inputs.verify-archive-layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          entries="$(unzip -Z1 package.zip)"
+          grep -qx 'plugin.json' <<< "$entries" || { echo "::error::package.zip missing root plugin.json"; exit 1; }
+          grep -qx 'index.js' <<< "$entries" || { echo "::error::package.zip missing root index.js"; exit 1; }
+          if grep -q '^asset/' <<< "$entries"; then
+            echo "::error::Unexpected asset/ directory in package.zip"
+            exit 1
+          fi
+          if grep -qE '(^|/)\.' <<< "$entries"; then
+            echo "::error::Dot-prefixed entry found in package.zip (rejected by SiYuan Bazaar syncignore rules)"
+            exit 1
+          fi
+
+      - name: Generate package checksum sidecar
+        id: checksum
+        shell: bash
+        env:
+          CHECKSUM_MODE: ${{ inputs.checksum-mode }}
+        run: |
+          set -euo pipefail
+          case "$CHECKSUM_MODE" in
+            sidecar)
+              sha256sum package.zip > package.zip.sha256
+              echo "file=package.zip.sha256" >> "$GITHUB_OUTPUT"
+              cat package.zip.sha256
+              ;;
+            sha256sums)
+              sha256sum package.zip > SHA256SUMS
+              echo "file=SHA256SUMS" >> "$GITHUB_OUTPUT"
+              cat SHA256SUMS
+              ;;
+            bare-hex)
+              sha256sum package.zip | awk '{print $1}' > package.zip.sha256
+              echo "file=package.zip.sha256" >> "$GITHUB_OUTPUT"
+              cat package.zip.sha256
+              ;;
+            skip)
+              test -s package.zip.sha256
+              echo "file=package.zip.sha256" >> "$GITHUB_OUTPUT"
+              cat package.zip.sha256
+              ;;
+            *)
+              echo "::error::Unsupported checksum-mode: $CHECKSUM_MODE"
+              exit 1
+              ;;
+          esac
+
+      # Unconditional SiYuan Bazaar hard gate (no skip switch).
+      - name: Bazaar release preflight (hard gate)
+        run: node scripts/bazaar-release-preflight.mjs
+
+      - name: Record release provenance (GH2)
+        if: inputs.run-provenance
+        run: node scripts/release-provenance.mjs record --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+
+      - name: Bundle size budget gate
+        if: inputs.bundle-budget-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.bundle-budget-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Verify source and tests (post-build EN-06)
+        if: inputs.verify-commands != ''
+        shell: bash
+        env:
+          CMDS: ${{ inputs.verify-commands }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" == \#* ]] && continue
+            echo "::group::$line"
+            bash -euo pipefail -c "$line"
+            echo "::endgroup::"
+          done <<< "$CMDS"
+
+      - name: Post-verify package and readiness gates
+        if: inputs.post-verify-commands != ''
+        shell: bash
+        env:
+          CMDS: ${{ inputs.post-verify-commands }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" == \#* ]] && continue
+            echo "::group::$line"
+            bash -euo pipefail -c "$line"
+            echo "::endgroup::"
+          done <<< "$CMDS"
+
+      - name: Verify release provenance (GH2)
+        if: inputs.run-provenance
+        run: node scripts/release-provenance.mjs verify --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+
+      - name: Prepare release asset list
+        id: release-meta
+        shell: bash
+        env:
+          CHECKSUM_FILE: ${{ steps.checksum.outputs.file }}
+          RUN_PROVENANCE: ${{ inputs.run-provenance }}
+          EXTRA_ASSETS: ${{ inputs.extra-release-assets }}
+        run: |
+          set -euo pipefail
+          assets="package.zip,${CHECKSUM_FILE}"
+          if [[ "$RUN_PROVENANCE" == "true" ]]; then
+            assets="${assets},.artifacts/release-provenance.json"
+          fi
+          if [[ -n "${EXTRA_ASSETS//[[:space:]]/}" ]]; then
+            assets="${assets},${EXTRA_ASSETS}"
+          fi
+          echo "artifacts=${assets}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes (script mode)
+        if: inputs.release-notes-mode == 'script'
+        id: notes-script
+        shell: bash
+        env:
+          NOTES_CMD: ${{ inputs.release-notes-script }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NOTES_CMD//[[:space:]]/}" ]]; then
+            echo "::error::release-notes-script is required when release-notes-mode is 'script'."
+            exit 1
+          fi
+          bash -euo pipefail -c "$NOTES_CMD"
+
+      - name: Prepare release notes (changelog or summary mode)
+        if: inputs.release-notes-mode == 'changelog' || inputs.release-notes-mode == 'summary'
+        shell: bash
+        env:
+          MODE: ${{ inputs.release-notes-mode }}
+          PLUGIN_NAME: ${{ inputs.plugin-name }}
+          CHECKSUM_FILE: ${{ steps.checksum.outputs.file }}
+        run: |
+          set -euo pipefail
+          checksum="$(awk '{print $1}' "$CHECKSUM_FILE")"
+          if [[ "$MODE" == "changelog" ]]; then
+            SHA_VAL="$checksum" node -e '
+              const fs = require("node:fs");
+              const tag = process.env.GITHUB_REF_NAME || "";
+              const ver = tag.replace(/^v/, "");
+              const label = process.env.PLUGIN_NAME || tag;
+              const checksum = process.env.SHA_VAL || "";
+              const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+              const out = [];
+              let active = false;
+              for (const line of lines) {
+                if (/^##\s+/.test(line)) {
+                  if (active) break;
+                  if (line.includes(ver)) {
+                    active = true;
+                    out.push(`### ${label} v${ver}`);
+                    continue;
+                  }
+                }
+                if (active) out.push(line);
+              }
+              const body = (out.join("\n").trim() || `### ${label} ${tag}`) + (checksum ? `\n\n- **package.zip SHA-256**: \`${checksum}\`` : "");
+              fs.writeFileSync("release-notes.md", body + "\n", "utf8");
+            '
+          else
+            cat > release-notes.md <<EOF
+          ## ${GITHUB_REF_NAME}
+
+          Source commit: ${GITHUB_SHA}
+          Package SHA-256: ${checksum}
+
+          This release passed CI, SiYuan Bazaar preflight, bundle budget, and production-package checks.
+          EOF
+          fi
+
+      - name: Publish GitHub Release (generated notes)
+        if: inputs.release-notes-mode == 'generated'
+        # v1.21.0 (replaces softprops/action-gh-release)
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
+        with:
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          artifacts: ${{ steps.release-meta.outputs.artifacts }}
+          generateReleaseNotes: true
+          token: ${{ github.token }}
+          prerelease: false
+
+      - name: Publish GitHub Release (script notes)
+        if: inputs.release-notes-mode == 'script'
+        # v1.21.0
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
+        with:
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          artifacts: ${{ steps.release-meta.outputs.artifacts }}
+          body: ${{ steps.notes-script.outputs.body }}
+          token: ${{ github.token }}
+          prerelease: false
+
+      - name: Publish GitHub Release (file notes)
+        if: inputs.release-notes-mode == 'changelog' || inputs.release-notes-mode == 'summary'
+        # v1.21.0
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
+        with:
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          artifacts: ${{ steps.release-meta.outputs.artifacts }}
+          bodyFile: release-notes.md
+          token: ${{ github.token }}
+          prerelease: false

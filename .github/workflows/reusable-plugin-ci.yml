@@ -1,0 +1,489 @@
+# Reusable two-tier CI workflow for Xiaolv Suite SiYuan plugins (WP-08 Stage 1).
+#
+# Caller contract:
+#   uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-ci.yml@main
+#
+# Security & governance:
+# - All actions are pinned to 40-char commit SHAs verified against upstream tags.
+# - Runner is pinned to ubuntu-24.04; Node defaults to 24; pnpm version comes
+#   exclusively from the caller repository's package.json "packageManager" field.
+# - Top-level permissions are minimal (contents: read).
+# - All workflow_call inputs are passed through env: (never interpolated inside run:).
+#   Caller workflows MUST only pass static trusted command strings from YAML.
+# - Keep input count <= 25 (GitHub Actions workflow_call hard limit); currently 23.
+name: Reusable Plugin CI
+
+on:
+  workflow_call:
+    inputs:
+      plugin-name:
+        description: "Display label used in job summaries."
+        required: false
+        type: string
+        default: ""
+      node-version:
+        description: "Node.js version passed to actions/setup-node."
+        required: false
+        type: string
+        default: "24"
+      install-args:
+        description: "Arguments passed to pnpm install."
+        required: false
+        type: string
+        default: "--frozen-lockfile"
+      tz:
+        description: "TZ environment variable for tests and builds."
+        required: false
+        type: string
+        default: "UTC"
+      fetch-depth:
+        description: "Git fetch depth for actions/checkout (use 0 if history/tags are needed)."
+        required: false
+        type: number
+        default: 1
+      browser-mode:
+        description: "Browser setup mode: none | playwright | playwright-core | setup-chrome."
+        required: false
+        type: string
+        default: "none"
+      chromium-wrapper:
+        description: "Create a no-sandbox Chromium wrapper and export BROWSER_PATH (playwright mode)."
+        required: false
+        type: boolean
+        default: false
+      browser-env-var:
+        description: "Optional env var name to receive setup-chrome executable path (e.g. LVCT_TEST_BROWSER)."
+        required: false
+        type: string
+        default: ""
+      install-cjk-fonts:
+        description: "Install fonts-noto-cjk for GH5 browser font parity."
+        required: false
+        type: boolean
+        default: false
+      cjk-evidence-script:
+        description: "Optional GH5 font evidence script path (e.g. scripts/gh5-font-evidence.cjs)."
+        required: false
+        type: string
+        default: ""
+      pre-check-command:
+        description: "Optional level-1 command run before check-command (e.g. pnpm lint)."
+        required: false
+        type: string
+        default: ""
+      check-command:
+        description: "Level-1 fast check command (types/svelte/i18n/meta/versions)."
+        required: false
+        type: string
+        default: "pnpm run check"
+      extra-fast-commands:
+        description: "Optional multiline level-1 fast gates run after check-command."
+        required: false
+        type: string
+        default: ""
+      run-level-2:
+        description: "Run level-2 full build, bundle budget, test, and smoke jobs."
+        required: false
+        type: boolean
+        default: true
+      build-command:
+        description: "Level-2 build command (webpack, vite, or dual build)."
+        required: false
+        type: string
+        default: "pnpm run build"
+      bundle-budget-command:
+        description: "Level-2 bundle budget gate command run after build (empty to skip)."
+        required: false
+        type: string
+        default: "pnpm run check:bundle"
+      test-command:
+        description: "Level-2 main test command run after build (EN-06 order)."
+        required: false
+        type: string
+        default: "pnpm test"
+      post-test-commands:
+        description: "Optional multiline level-2 gates run after test-command."
+        required: false
+        type: string
+        default: ""
+      run-provenance-check:
+        description: "Run GH2 scripts/release-provenance.mjs selftest (level-1) and dry-run record/verify (level-2)."
+        required: false
+        type: boolean
+        default: false
+      artifact-path:
+        description: "Optional multiline path(s) uploaded as build-artifacts in level-2."
+        required: false
+        type: string
+        default: ""
+      ui-regression-commands:
+        description: "Optional multiline browser UI regression commands run in a parallel job (each line runs even if an earlier line fails)."
+        required: false
+        type: string
+        default: ""
+      level-2-timeout-minutes:
+        description: "Timeout in minutes for level-2-full job."
+        required: false
+        type: number
+        default: 30
+      report-only:
+        description: "Canary rollout soft-fail mode inside reusable jobs (shadow non-required workflow is preferred for branch protection)."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  level-1-fast:
+    name: Level 1 - Fast Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: ${{ inputs.report-only }}
+    env:
+      TZ: ${{ inputs.tz }}
+    steps:
+      - name: Canary report-only notice
+        if: inputs.report-only
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin-name }}
+        run: |
+          echo "::warning::reusable-plugin-ci (${PLUGIN_NAME:-plugin}) is running in report-only canary mode."
+          echo "### Canary mode: \`report-only\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Failures in this job are soft-failed for rollout observation. Prefer a non-required shadow workflow for authentic red/green signals." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # v6.1.0 (supports pnpm v12; reads package.json packageManager as single source of truth)
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        # v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        env:
+          INSTALL_ARGS: ${{ inputs.install-args }}
+        run: |
+          set -euo pipefail
+          pnpm install ${INSTALL_ARGS}
+
+      - name: Release provenance verifier self-test (GH2)
+        if: inputs.run-provenance-check
+        run: node scripts/release-provenance.mjs selftest
+
+      - name: Pre-check gate
+        if: inputs.pre-check-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.pre-check-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Fast check gate
+        if: inputs.check-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.check-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Extra fast gates
+        if: inputs.extra-fast-commands != ''
+        shell: bash
+        env:
+          CMDS: ${{ inputs.extra-fast-commands }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" == \#* ]] && continue
+            echo "::group::$line"
+            bash -euo pipefail -c "$line"
+            echo "::endgroup::"
+          done <<< "$CMDS"
+
+  level-2-full:
+    name: Level 2 - Full Gates
+    needs: level-1-fast
+    if: inputs.run-level-2
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.level-2-timeout-minutes }}
+    continue-on-error: ${{ inputs.report-only }}
+    env:
+      TZ: ${{ inputs.tz }}
+    steps:
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # v6.1.0
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        # v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        env:
+          INSTALL_ARGS: ${{ inputs.install-args }}
+        run: |
+          set -euo pipefail
+          pnpm install ${INSTALL_ARGS}
+
+      - name: Set up Playwright Chromium
+        if: inputs.browser-mode == 'playwright'
+        shell: bash
+        env:
+          USE_WRAPPER: ${{ inputs.chromium-wrapper }}
+        run: |
+          set -euo pipefail
+          pnpm exec playwright install --with-deps chromium
+          if [[ "$USE_WRAPPER" == "true" ]]; then
+            browser_path="$(node -e "process.stdout.write(require('@playwright/test').chromium.executablePath())")"
+            test -x "$browser_path"
+            wrapper_path="$RUNNER_TEMP/chromium-wrapper"
+            printf '#!/usr/bin/env bash\nexec "%s" --no-sandbox --disable-dev-shm-usage --disable-background-networking --no-default-browser-check --disable-component-update "$@"\n' "$browser_path" > "$wrapper_path"
+            chmod +x "$wrapper_path"
+            printf 'BROWSER_PATH=%s\n' "$wrapper_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up playwright-core Chromium
+        if: inputs.browser-mode == 'playwright-core'
+        run: pnpm exec playwright-core install --with-deps chromium
+
+      - name: Set up Chrome
+        if: inputs.browser-mode == 'setup-chrome'
+        id: chrome
+        # v2.2.0 (replaces floating @v2)
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
+        with:
+          install-dependencies: true
+
+      - name: Export setup-chrome path env var
+        if: inputs.browser-mode == 'setup-chrome' && inputs.browser-env-var != ''
+        shell: bash
+        env:
+          ENV_VAR_NAME: ${{ inputs.browser-env-var }}
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ENV_VAR_NAME" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+            echo "Invalid browser-env-var name: $ENV_VAR_NAME" >&2
+            exit 1
+          fi
+          printf '%s=%s\n' "$ENV_VAR_NAME" "$CHROME_PATH" >> "$GITHUB_ENV"
+
+      - name: Install Noto CJK fonts (GH5 browser font parity)
+        if: inputs.install-cjk-fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Record CJK font evidence (GH5)
+        if: inputs.cjk-evidence-script != ''
+        shell: bash
+        env:
+          EVIDENCE_SCRIPT: ${{ inputs.cjk-evidence-script }}
+        run: |
+          set -euo pipefail
+          node "$EVIDENCE_SCRIPT"
+
+      - name: Upload CJK font evidence (GH5)
+        if: always() && inputs.cjk-evidence-script != ''
+        # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gh5-font-evidence-level2
+          path: ${{ runner.temp }}/gh5-font-evidence
+          retention-days: 7
+
+      # EN-06: Build MUST precede budget checks and tests that assert on dist/ or package.zip.
+      - name: Build
+        if: inputs.build-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.build-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Bundle size budget gate
+        if: inputs.bundle-budget-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.bundle-budget-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Tests
+        if: inputs.test-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.test-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Post-test gates
+        if: inputs.post-test-commands != ''
+        shell: bash
+        env:
+          CMDS: ${{ inputs.post-test-commands }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" == \#* ]] && continue
+            echo "::group::$line"
+            bash -euo pipefail -c "$line"
+            echo "::endgroup::"
+          done <<< "$CMDS"
+
+      - name: Release provenance dry run (GH2)
+        if: inputs.run-provenance-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/release-provenance.mjs record --commit "${GITHUB_SHA}"
+          node scripts/release-provenance.mjs verify --commit "${GITHUB_SHA}"
+
+      - name: Upload build artifacts
+        if: inputs.artifact-path != ''
+        # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: build-artifacts
+          path: ${{ inputs.artifact-path }}
+          retention-days: 7
+
+  ui-regression:
+    name: Level 2 - UI Regression
+    needs: level-1-fast
+    if: inputs.run-level-2 && inputs.ui-regression-commands != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    continue-on-error: ${{ inputs.report-only }}
+    env:
+      TZ: ${{ inputs.tz }}
+    steps:
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # v6.1.0
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        # v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        env:
+          INSTALL_ARGS: ${{ inputs.install-args }}
+        run: |
+          set -euo pipefail
+          pnpm install ${INSTALL_ARGS}
+
+      - name: Set up Playwright Chromium
+        if: inputs.browser-mode == 'playwright'
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Set up playwright-core Chromium
+        if: inputs.browser-mode == 'playwright-core'
+        run: pnpm exec playwright-core install --with-deps chromium
+
+      - name: Set up Chrome
+        if: inputs.browser-mode == 'setup-chrome'
+        id: chrome
+        # v2.2.0
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
+        with:
+          install-dependencies: true
+
+      - name: Export setup-chrome path env var
+        if: inputs.browser-mode == 'setup-chrome' && inputs.browser-env-var != ''
+        shell: bash
+        env:
+          ENV_VAR_NAME: ${{ inputs.browser-env-var }}
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ENV_VAR_NAME" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+            echo "Invalid browser-env-var name: $ENV_VAR_NAME" >&2
+            exit 1
+          fi
+          printf '%s=%s\n' "$ENV_VAR_NAME" "$CHROME_PATH" >> "$GITHUB_ENV"
+
+      - name: Install Noto CJK fonts (GH5 browser font parity)
+        if: inputs.install-cjk-fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Record CJK font evidence (GH5)
+        if: inputs.cjk-evidence-script != ''
+        shell: bash
+        env:
+          EVIDENCE_SCRIPT: ${{ inputs.cjk-evidence-script }}
+        run: |
+          set -euo pipefail
+          node "$EVIDENCE_SCRIPT"
+
+      - name: Build before UI regression
+        if: inputs.build-command != ''
+        shell: bash
+        env:
+          CMD: ${{ inputs.build-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Run UI regression commands (collect all outcomes)
+        shell: bash
+        env:
+          CMDS: ${{ inputs.ui-regression-commands }}
+        run: |
+          set -uo pipefail
+          failed=0
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" == \#* ]] && continue
+            echo "::group::$line"
+            if ! bash -euo pipefail -c "$line"; then
+              echo "::error::UI regression command failed: $line"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<< "$CMDS"
+          exit "$failed"
+
+      - name: Upload CJK font evidence (GH5)
+        if: always() && inputs.cjk-evidence-script != ''
+        # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gh5-font-evidence-ui
+          path: ${{ runner.temp }}/gh5-font-evidence
+          retention-days: 7
