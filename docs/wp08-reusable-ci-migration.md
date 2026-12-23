@@ -98,14 +98,19 @@ jobs:
 
 ```yaml
 # .github/workflows/release.yml（阶段 2 切换目标）
+# 重要：不要在 caller 顶层再声明 concurrency: group: release-${{ github.ref }}！
+# reusable-plugin-release.yml 已内置同组串行并发控制；caller 重复声明会触发
+# GitHub Actions 死锁取消（2026-12-23 siyuan-home run 51295027502 实测）。
 name: Create Release on Tag Push
 on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read
 jobs:
   release:
+    permissions:
+      contents: write
     uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-release.yml@main
     with:
       plugin-name: siyuan-home
@@ -133,20 +138,33 @@ jobs:
 3. **`origin/main` 防御拉取**：`verify-tag-on-main: true` 前先尝试 `git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main`（失败仅告警并回退至既有 `origin/main` ref，仍要求 ref 存在且包含 tag commit）。
 4. **Release 元数据对齐**：3 个 `ncipollo/release-action` 步骤显式传 `tag: ${{ github.ref_name }}` 与 `name: ${{ github.ref_name }}`；`summary` 模式补回独立宿主验收提示句。
 
-调用示例（`workflow_dispatch` 演练分支）：
+调用示例（`workflow_dispatch` 演练分支；**同样禁止在 caller 顶层声明 `concurrency: group: release-${{ github.ref }}`**）：
 
 ```yaml
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry-run:
+        type: boolean
+        default: true
+permissions:
+  contents: read
 jobs:
   release:
+    permissions:
+      contents: write
     uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-release.yml@main
     with:
       plugin-name: siyuan-home
       dry-run: ${{ github.event_name == 'workflow_dispatch' }}
 ```
+
+> **防再犯规则（2026-12-23 管家 run `51295027502` 实测）**：
+> - `reusable-plugin-release.yml` 自身已声明 `concurrency: group: release-${{ github.ref }}`（`cancel-in-progress: false`）；调用方（caller）**严禁**在顶层复制同组 `concurrency` 块，否则 GitHub Actions 启动即死锁取消（0 jobs）。
+> - 后续 7 仓迁移时一律删除原 `release.yml` 的顶层 `concurrency` 块（如 `小驴雷切` 同步改 `tests/host/ci-gate-consistency.test.cjs` 改为断言模板/无同组重复声明，避免 caller 复制）。
+> - 若某插件运行期需保留 `asset/`（如 `siyuan-home` 的 `src/core/pinyin.ts` 加载 `asset/pinyin-dict.json`），caller 传 `verify-archive-layout: false`（`bazaar-release-preflight.mjs` 仍无条件强检根文件与 dotfiles）。
 
 推荐切换顺序：① 本仓模板 PR 合并 → ② `siyuan-home` 试点 `workflow_dispatch dry-run: true` → ③ Wave 1 `lv-cards`（1 测试）→ `exam`（等 `fix/exam-dialog-focus-timer` 收口后）→ `glean` → ④ Wave 2 `checkin` → `common` → ⑤ Wave 3 `contacts`（1 测试）→ `speed-switch`（8 host 测试）→ ⑥ 正式 `2026.12.37` 升版、`release.py bazaar-check/tag` 与回写 `release-manifest.json`。
 
