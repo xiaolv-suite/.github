@@ -2,10 +2,15 @@
 #
 # Caller contract:
 #   permissions:
-#     contents: write
+#     contents: read (top-level) + contents: write (job-level)
 #   jobs:
 #     release:
 #       uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-release.yml@main
+#
+#   IMPORTANT: Do NOT declare a top-level `concurrency: group: release-${{ github.ref }}`
+#   in the caller workflow. This reusable workflow already defines that concurrency group;
+#   duplicating it in the caller causes GitHub Actions to cancel the run immediately with a
+#   concurrency deadlock (observed in siyuan-home run 51295027502).
 #
 # Key guarantees:
 # - Unconditional SiYuan Bazaar hard gate (scripts/bazaar-release-preflight.mjs);
