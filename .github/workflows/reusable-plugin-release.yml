@@ -15,7 +15,8 @@
 # - Uses SHA-pinned ncipollo/release-action (replaces softprops/action-gh-release).
 # - All actions are pinned to verified 40-char commit SHAs; runner pinned to ubuntu-24.04.
 # - All workflow_call inputs passed via env: (never interpolated directly inside run:).
-# - Input count <= 25 (GitHub Actions workflow_call hard limit); currently 21.
+# - Input count <= 25 (GitHub Actions workflow_call hard limit); currently 22.
+# - Supports optional dry-run rehearsal mode (workflow_dispatch without tag/Release).
 name: Reusable Plugin Release
 
 on:
@@ -128,6 +129,11 @@ on:
         required: false
         type: number
         default: 30
+      dry-run:
+        description: "Rehearsal mode (workflow_dispatch): skip tag==manifest equality and Release publish while running build, archive checks, bazaar check (allowing only bazaar-version-not-greater), budget, verify, and uploading artifacts."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -158,13 +164,21 @@ jobs:
         shell: bash
         env:
           VERIFY_TAG_ON_MAIN: ${{ inputs.verify-tag-on-main }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "::notice::dry-run enabled: skipping strict tag format and origin/main ancestry checks for ref '${GITHUB_REF_NAME}'."
+            exit 0
+          fi
           if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. SiYuan Bazaar requires strict 3-segment semver/CalVer (vYYYY.M.N); 4-segment tags are forbidden."
             exit 1
           fi
           if [[ "$VERIFY_TAG_ON_MAIN" == "true" ]]; then
+            if ! git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main 2>/dev/null; then
+              echo "::warning::git fetch origin main failed or skipped; falling back to existing origin/main ref."
+            fi
             if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
               echo "::error::origin/main ref not available for ancestry check."
               exit 1
@@ -192,11 +206,21 @@ jobs:
 
       - name: Validate manifest versions match tag
         shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
-          tag_version="${GITHUB_REF_NAME#v}"
           package_version="$(node -p "require('./package.json').version")"
           plugin_version="$(node -p "require('./plugin.json').version")"
+          if [[ "$package_version" != "$plugin_version" ]]; then
+            echo "::error::package.json (${package_version}) does not match plugin.json (${plugin_version})."
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "::notice::dry-run enabled: manifest versions match (${package_version}); skipping tag equality check for ref '${GITHUB_REF_NAME}'."
+            exit 0
+          fi
+          tag_version="${GITHUB_REF_NAME#v}"
           if [[ "$tag_version" != "$package_version" ]]; then
             echo "::error::Tag version (${tag_version}) does not match package.json (${package_version})."
             exit 1
@@ -342,12 +366,49 @@ jobs:
           esac
 
       # Unconditional SiYuan Bazaar hard gate (no skip switch).
+      # In dry-run mode, pass the current manifest version and tolerate ONLY
+      # bazaar-version-not-greater (since an unbumped version is already on stage).
       - name: Bazaar release preflight (hard gate)
-        run: node scripts/bazaar-release-preflight.mjs
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" != "true" ]]; then
+            node scripts/bazaar-release-preflight.mjs
+            exit 0
+          fi
+          current_ver="$(node -p "require('./plugin.json').version")"
+          set +e
+          output="$(node scripts/bazaar-release-preflight.mjs --tag "v${current_ver}" 2>&1)"
+          rc=$?
+          set -e
+          printf '%s\n' "$output"
+          if [[ "$rc" -eq 0 ]]; then
+            exit 0
+          fi
+          OUTPUT="$output" node -e '
+            const out = process.env.OUTPUT || "";
+            if (!out.includes("BAZAAR_PREFLIGHT_FAIL")) process.exit(1);
+            const codes = [...out.matchAll(/^\s*-\s+\[([a-z0-9-]+)\]/gm)].map((m) => m[1]);
+            if (codes.length === 0 || codes.some((c) => c !== "bazaar-version-not-greater")) {
+              process.exit(1);
+            }
+          ' || exit "$rc"
+          echo "::notice::dry-run: bazaar preflight reported only bazaar-version-not-greater for v${current_ver}; all other bazaar rules passed."
 
       - name: Record release provenance (GH2)
         if: inputs.run-provenance
-        run: node scripts/release-provenance.mjs record --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            node scripts/release-provenance.mjs record --commit "${GITHUB_SHA}"
+          else
+            node scripts/release-provenance.mjs record --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+          fi
 
       - name: Bundle size budget gate
         if: inputs.bundle-budget-command != ''
@@ -361,13 +422,20 @@ jobs:
         shell: bash
         env:
           CMDS: ${{ inputs.verify-commands }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
+          current_ver="$(node -p "require('./plugin.json').version")"
           while IFS= read -r line; do
             [[ -z "${line//[[:space:]]/}" ]] && continue
             [[ "$line" == \#* ]] && continue
             echo "::group::$line"
-            bash -euo pipefail -c "$line"
+            if [[ "$DRY_RUN" == "true" && "$line" == *"release-version-preflight.cjs"* ]]; then
+              echo "::notice::dry-run: running release-version-preflight.cjs against current manifest version v${current_ver}."
+              GITHUB_REF_NAME="v${current_ver}" bash -euo pipefail -c "$line"
+            else
+              bash -euo pipefail -c "$line"
+            fi
             echo "::endgroup::"
           done <<< "$CMDS"
 
@@ -386,9 +454,64 @@ jobs:
             echo "::endgroup::"
           done <<< "$CMDS"
 
+      # Post-verify checksum guarantee (fixes repro:audit double-build overwriting package.zip).
+      # When run-provenance is enabled, fail closed on any drift instead of overwriting silently.
+      - name: Refresh or verify package checksum sidecar (post-verify)
+        shell: bash
+        env:
+          CHECKSUM_MODE: ${{ inputs.checksum-mode }}
+          CHECKSUM_FILE: ${{ steps.checksum.outputs.file }}
+          RUN_PROVENANCE: ${{ inputs.run-provenance }}
+        run: |
+          set -euo pipefail
+          test -s package.zip
+          actual_sha="$(sha256sum package.zip | awk '{print $1}')"
+          prev_sha=""
+          if [[ -f "$CHECKSUM_FILE" ]]; then
+            prev_sha="$(awk '{print $1}' "$CHECKSUM_FILE" | tr '[:upper:]' '[:lower:]')"
+          fi
+          if [[ "$RUN_PROVENANCE" == "true" || "$CHECKSUM_MODE" == "skip" ]]; then
+            if [[ -z "$prev_sha" || "$prev_sha" != "$actual_sha" ]]; then
+              echo "::error::package.zip digest changed during verify (${prev_sha:-missing} -> ${actual_sha}); refusing to overwrite ${CHECKSUM_FILE} under run-provenance/skip mode."
+              exit 1
+            fi
+            echo "Post-verify checksum verified unchanged (${CHECKSUM_FILE}): ${actual_sha}"
+            exit 0
+          fi
+          case "$CHECKSUM_MODE" in
+            sidecar)
+              sha256sum package.zip > package.zip.sha256
+              ;;
+            sha256sums)
+              sha256sum package.zip > SHA256SUMS
+              ;;
+            bare-hex)
+              printf '%s\n' "$actual_sha" > package.zip.sha256
+              ;;
+            *)
+              echo "::error::Unsupported checksum-mode: $CHECKSUM_MODE"
+              exit 1
+              ;;
+          esac
+          if [[ -n "$prev_sha" && "$prev_sha" != "$actual_sha" ]]; then
+            echo "::warning::package.zip digest changed during verify (${prev_sha} -> ${actual_sha}); refreshed ${CHECKSUM_FILE}."
+          else
+            echo "Post-verify checksum confirmed (${CHECKSUM_FILE})."
+          fi
+          cat "$CHECKSUM_FILE"
+
       - name: Verify release provenance (GH2)
         if: inputs.run-provenance
-        run: node scripts/release-provenance.mjs verify --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            node scripts/release-provenance.mjs verify --commit "${GITHUB_SHA}"
+          else
+            node scripts/release-provenance.mjs verify --tag "${GITHUB_REF_NAME}" --commit "${GITHUB_SHA}"
+          fi
 
       - name: Prepare release asset list
         id: release-meta
@@ -414,13 +537,20 @@ jobs:
         shell: bash
         env:
           NOTES_CMD: ${{ inputs.release-notes-script }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
           if [[ -z "${NOTES_CMD//[[:space:]]/}" ]]; then
             echo "::error::release-notes-script is required when release-notes-mode is 'script'."
             exit 1
           fi
-          bash -euo pipefail -c "$NOTES_CMD"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            current_ver="$(node -p "require('./plugin.json').version")"
+            echo "::notice::dry-run: previewing release notes script with GITHUB_REF_NAME=v${current_ver}."
+            GITHUB_REF_NAME="v${current_ver}" bash -euo pipefail -c "$NOTES_CMD"
+          else
+            bash -euo pipefail -c "$NOTES_CMD"
+          fi
 
       - name: Prepare release notes (changelog or summary mode)
         if: inputs.release-notes-mode == 'changelog' || inputs.release-notes-mode == 'summary'
@@ -429,13 +559,15 @@ jobs:
           MODE: ${{ inputs.release-notes-mode }}
           PLUGIN_NAME: ${{ inputs.plugin-name }}
           CHECKSUM_FILE: ${{ steps.checksum.outputs.file }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
           checksum="$(awk '{print $1}' "$CHECKSUM_FILE")"
           if [[ "$MODE" == "changelog" ]]; then
             SHA_VAL="$checksum" node -e '
               const fs = require("node:fs");
-              const tag = process.env.GITHUB_REF_NAME || "";
+              const pkgVer = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+              const tag = process.env.DRY_RUN === "true" ? `v${pkgVer}` : (process.env.GITHUB_REF_NAME || "");
               const ver = tag.replace(/^v/, "");
               const label = process.env.PLUGIN_NAME || tag;
               const checksum = process.env.SHA_VAL || "";
@@ -457,21 +589,57 @@ jobs:
               fs.writeFileSync("release-notes.md", body + "\n", "utf8");
             '
           else
+            display_ref="${GITHUB_REF_NAME}"
+            if [[ "$DRY_RUN" == "true" ]]; then
+              display_ref="v$(node -p "require('./plugin.json').version") (dry-run)"
+            fi
             cat > release-notes.md <<EOF
-          ## ${GITHUB_REF_NAME}
+          ## ${display_ref}
 
           Source commit: ${GITHUB_SHA}
           Package SHA-256: ${checksum}
 
           This release passed CI, SiYuan Bazaar preflight, bundle budget, and production-package checks.
+
+          Host acceptance remains separate from CI: real SiYuan desktop walkthroughs, Android, real AI provider error matrices, multi-window synchronization, and third-party-theme/accessibility checks require dedicated test environments.
           EOF
           fi
 
+      - name: Stage dry-run rehearsal artifacts
+        if: inputs.dry-run
+        shell: bash
+        env:
+          CHECKSUM_FILE: ${{ steps.checksum.outputs.file }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-dry-run"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp package.zip "$CHECKSUM_FILE" "$out/"
+          if [[ -f .artifacts/release-provenance.json ]]; then
+            cp .artifacts/release-provenance.json "$out/"
+          fi
+          if [[ -f release-notes.md ]]; then
+            cp release-notes.md "$out/"
+          fi
+          ls -la "$out"
+
+      - name: Upload dry-run rehearsal artifacts
+        if: inputs.dry-run
+        # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-dry-run-artifacts
+          path: ${{ runner.temp }}/release-dry-run
+          retention-days: 7
+
       - name: Publish GitHub Release (generated notes)
-        if: inputs.release-notes-mode == 'generated'
+        if: ${{ !inputs.dry-run && inputs.release-notes-mode == 'generated' }}
         # v1.21.0 (replaces softprops/action-gh-release)
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
         with:
+          tag: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           allowUpdates: true
           artifactErrorsFailBuild: true
           artifacts: ${{ steps.release-meta.outputs.artifacts }}
@@ -480,10 +648,12 @@ jobs:
           prerelease: false
 
       - name: Publish GitHub Release (script notes)
-        if: inputs.release-notes-mode == 'script'
+        if: ${{ !inputs.dry-run && inputs.release-notes-mode == 'script' }}
         # v1.21.0
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
         with:
+          tag: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           allowUpdates: true
           artifactErrorsFailBuild: true
           artifacts: ${{ steps.release-meta.outputs.artifacts }}
@@ -492,10 +662,12 @@ jobs:
           prerelease: false
 
       - name: Publish GitHub Release (file notes)
-        if: inputs.release-notes-mode == 'changelog' || inputs.release-notes-mode == 'summary'
+        if: ${{ !inputs.dry-run && (inputs.release-notes-mode == 'changelog' || inputs.release-notes-mode == 'summary') }}
         # v1.21.0
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
         with:
+          tag: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           allowUpdates: true
           artifactErrorsFailBuild: true
           artifacts: ${{ steps.release-meta.outputs.artifacts }}

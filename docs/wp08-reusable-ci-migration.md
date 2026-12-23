@@ -34,7 +34,7 @@
 | 自定义 Secrets | **零** | **零**（仅使用宿主注入的 `github.token`） |
 | `persist-credentials` | `false` | `false`（`fetch-depth: 0` 已包含 `origin/main` 与标签引用，祖先校验无需留存凭据） |
 | 注入防护 | 所有 `inputs.*` 经 `env:` 传入，绝不直接插值进 `run:` | 同左；`browser-env-var` 校验 `^[A-Z_][A-Z0-9_]*$` |
-| `workflow_call` 输入上限 | **23 / 25** | **21 / 25** |
+| `workflow_call` 输入上限 | **23 / 25** | **22 / 25** |
 | 思源集市硬门禁 | — | **无跳过开关**，无条件执行 `node scripts/bazaar-release-preflight.mjs` |
 | Tag 版本硬校验 | — | 仅允许三段 `^v[0-9]+\.[0-9]+\.[0-9]+$`，拒绝四段如 `v2026.12.34.1` |
 
@@ -65,12 +65,12 @@
 | --- | :---: | --- | --- | :---: | --- |
 | **小驴管家** | `true` | `sidecar` | `generated` | `false` / `true` | `post-verify-commands`: `node scripts/verify-loader-semantics.mjs` + `pnpm run smoke`；`bundle-budget-command`: `node scripts/check-bundle-budget.mjs` |
 | **小驴考试** | `false` | **`sha256sums`**（`SHA256SUMS`） | `generated` | `false` / `true` | **修复双次 `pnpm build`**（改为单次 build 后跑 `pnpm guard` + `pnpm verify:package` + `pnpm release:check`） |
-| **小驴闪卡** | `true` | `sidecar` | **`summary`** | `false` / `true` | `verify-commands` 含 `pnpm check` / `pnpm test -- --run` / `pnpm check:docs-facts` / `node scripts/check-governance.mjs` |
+| **小驴闪卡** | `false`（建议保留确定性 zip；若复刻旧 CI `zip -r` 覆盖行为可设 `true`） | `sidecar` | **`summary`** | `false` / `true` | `verify-commands` 含 `pnpm check` / `pnpm test -- --run` / `pnpm check:docs-facts` / `node scripts/check-governance.mjs`；同步改 `tests/topic158-cards-sidecar-format.spec.ts` |
 | **小驴拾遗** | `false` | `sidecar` | `generated` | `true` / `true` | `tz: Asia/Shanghai`；`GLEAN_REQUIRE_DIST=1 pnpm test`；`extra-release-assets: dist/index.js,dist/index.css,plugin.json` |
 | **小驴打卡** | `false` | `sidecar` | `generated` | `true` / `true` | `extra-release-assets: dist/index.js,dist/index.css,plugin.json` |
 | **小驴常用** | `false` | `sidecar` | **`script`** | `true` / `true` | `release-notes-script: 'node scripts/extract-release-notes.cjs "${GITHUB_REF_NAME#v}"'`；替代 `softprops/action-gh-release@v2` |
-| **小驴雷切** | `false` | **`bare-hex`**（裸 64 hex） | `generated` | `false` / `true` | 校验前先刷新 Linux sidecar；`verify-commands` 含 `node scripts/release-version-preflight.cjs` + `pnpm verify:release`；`post-verify-commands` 含 `SW_REQUIRE_PACKAGE=1 node --test tests/host/package-integrity.test.cjs tests/host/final-package-audit.test.cjs`；替代 `@v4` 与 `softprops` |
-| **小驴人脉** | `false` | `sidecar` | **`changelog`** | `false` / `true` | `browser-mode: setup-chrome` + `LVCT_TEST_BROWSER`；`verify-commands` 显式列出 `pnpm test:ecosystem:reliability` + `node scripts/check-release.mjs`；替代 `@v7/@v6/@v2` 与 `softprops`；注：仓内另存 `.github/release.yml`（Release notes 分类配置或冗余文件）阶段 2 核查 |
+| **小驴雷切** | `false` | **`bare-hex`**（裸 64 hex） | `generated` | `false` / `true` | `post-verify` 后自动刷新 `bare-hex` sidecar（修复 `repro:audit` 双次构建覆盖 `package.zip`）；`verify-commands` 含 `node scripts/release-version-preflight.cjs` + `pnpm verify:release`；`post-verify-commands` 含 `SW_REQUIRE_PACKAGE=1 node --test tests/host/package-integrity.test.cjs tests/host/final-package-audit.test.cjs`；同步改 8 个 `tests/host/*.test.cjs` |
+| **小驴人脉** | `false` | `sidecar` | **`changelog`** | `false` / `true` | `browser-mode: setup-chrome` + `LVCT_TEST_BROWSER`；`verify-commands` 显式列出 `pnpm test:unit` + `pnpm test:ecosystem:reliability`，`post-verify-commands` 跑 `node scripts/check-release.mjs`；保留 `.github/release.yml`；同步改 `tests/ci-release-wiring.test.mjs` |
 
 ### 3.3 调用方最简示例（以小驴管家 `ci.yml` / `release.yml` 灰度为例）
 
@@ -121,6 +121,34 @@ jobs:
         node scripts/verify-loader-semantics.mjs
         pnpm run smoke
 ```
+
+### 3.4 `dry-run` 无升版演练用法与 2026-12-23 模板修复说明
+
+针对 `2026.12.37` 发版前预演，本模板已合入 4 项修复（`fix/wp08-release-template-gaps`，`inputs` 21 → **22/25**）：
+1. **post-verify 校验和保证（0 新 input）**：在 `post-verify-commands` 后、`Verify release provenance` 与 `Prepare release asset list` 前复核/刷新 sidecar——`run-provenance: true` 或 `checksum-mode: skip` 时只校验不覆盖（防静默篡改）；`sidecar` / `sha256sums` / `bare-hex` 按原格式重写并打印日志（解决雷切 `repro:audit` 双次构建覆盖 `package.zip`）。
+2. **`dry-run: boolean`（默认 `false`）**：通过 `workflow_dispatch` 触发并传 `dry-run: true`，即可在不升版、不打 tag、不建 Release 下跑完构建/产包结构/校验和/预算/验证/provenance 校验，并把 `package.zip` + sidecar（及可选 `release-provenance.json` / `release-notes.md`）作为 `release-dry-run-artifacts` 上传（保留 7 天）：
+   - `bazaar-release-preflight.mjs` 正式 tag 模式**完全不动（硬门禁）**；仅 `dry-run: true` 时传当前清单版本 `--tag v<version>` 且只放行唯一码 `bazaar-version-not-greater`，其它任一 `bazaar-*` 问题仍 fail。
+   - `release-provenance.mjs` 在 `dry-run` 下省略 `--tag`（走自带 `tag-skip`，仍核对 commit / dist / zip / sidecar）。
+   - `extract-release-notes.cjs`（`常用`）、`release-version-preflight.cjs`（`雷切`）及 `changelog`/`summary` 预览在 `dry-run` 下使用当前清单版本做安全预览，3 个 `ncipollo/release-action` 步骤全部受 `!inputs.dry-run` 保护。
+3. **`origin/main` 防御拉取**：`verify-tag-on-main: true` 前先尝试 `git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main`（失败仅告警并回退至既有 `origin/main` ref，仍要求 ref 存在且包含 tag commit）。
+4. **Release 元数据对齐**：3 个 `ncipollo/release-action` 步骤显式传 `tag: ${{ github.ref_name }}` 与 `name: ${{ github.ref_name }}`；`summary` 模式补回独立宿主验收提示句。
+
+调用示例（`workflow_dispatch` 演练分支）：
+
+```yaml
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  release:
+    uses: xiaolv-suite/.github/.github/workflows/reusable-plugin-release.yml@main
+    with:
+      plugin-name: siyuan-home
+      dry-run: ${{ github.event_name == 'workflow_dispatch' }}
+```
+
+推荐切换顺序：① 本仓模板 PR 合并 → ② `siyuan-home` 试点 `workflow_dispatch dry-run: true` → ③ Wave 1 `lv-cards`（1 测试）→ `exam`（等 `fix/exam-dialog-focus-timer` 收口后）→ `glean` → ④ Wave 2 `checkin` → `common` → ⑤ Wave 3 `contacts`（1 测试）→ `speed-switch`（8 host 测试）→ ⑥ 正式 `2026.12.37` 升版、`release.py bazaar-check/tag` 与回写 `release-manifest.json`。
 
 ---
 
