@@ -355,6 +355,10 @@ jobs:
             echo "::notice::Legacy $script lacks --stage-json; skipping offline preflight (release workflow still enforces the online hard gate)."
             exit 0
           fi
+          if [[ ! -f package.zip ]]; then
+            echo "::notice::package.zip not produced by caller build; skipping offline bazaar preflight (release workflow still enforces the online hard gate)."
+            exit 0
+          fi
           version="$(node -p "const p=require('./plugin.json'); typeof p.version==='string'?p.version.trim():''")"
           if [[ -z "$version" ]]; then
             echo "::error::plugin.json version is missing; cannot run offline bazaar preflight."

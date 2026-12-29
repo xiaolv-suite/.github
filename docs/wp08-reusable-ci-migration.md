@@ -47,7 +47,7 @@
 ### 2.1 内置离线兼容入口（Wave 1b，0 新 input）
 
 - `reusable-plugin-ci.yml` 的 `level-1-fast` 在 `Extra fast gates` 后自动检测并运行 `scripts/check-redlines.mjs`（兼容 `.cjs`/`.js` 同名脚本；存在即跑，缺失仅 `::notice::` 跳过，不阻断旧调用方）。
-- `reusable-plugin-ci.yml` 的 `level-2-full` 在 `Build` 后自动检测 `scripts/bazaar-release-preflight.mjs`：仅当脚本支持 `--stage-json` 时，以本地空 stage 快照（`{"repos":[]}`，零网络请求）运行离线结构/清单/zip 预检（tag 取 `plugin.json` 当前版本）；缺失或旧版脚本仅 `::notice::` 跳过。Release 模板的在线 stage 硬门禁保持不变。
+- `reusable-plugin-ci.yml` 的 `level-2-full` 在 `Build` 后自动检测 `scripts/bazaar-release-preflight.mjs`：仅当脚本支持 `--stage-json` 且 `Build` 产出 `package.zip` 时，以本地空 stage 快照（`{"repos":[]}`，零网络请求）运行离线结构/清单/zip 预检（tag 取 `plugin.json` 当前版本）；缺失脚本/旧版脚本/未产出 `package.zip` 仅 `::notice::` 跳过。Release 模板的在线 stage 硬门禁保持不变。
 - `workflow_call` inputs 数量保持不变（CI 23/25、Release 22/25）；`report-only` 灰度仍由 job 级 `continue-on-error` 统一软失败；无需修改任何旧 caller。
 
 ## 3. 八大插件仓接入参数映射表
