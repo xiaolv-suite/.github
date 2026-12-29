@@ -14,11 +14,13 @@
 | Action | 锁定 SHA | 真实标签 | 8 仓现有引用与勘误 |
 | --- | --- | --- | --- |
 | `actions/checkout` | `3d3c42e5aac5ba805825da76410c181273ba90b1` | `v7.0.1` | 拾遗 / 管家 / 考试 / 闪卡已用；常用 / 打卡 / 雷切为浮动 `@v4`，人脉为浮动 `@v7` |
-| `pnpm/action-setup` | `ea17c68df8912ef543352723c149a84f56e3d413` | `v6.1.0`（原生支持 pnpm v12） | 考试 / 闪卡已用；管家 `0977fd99` 实际为较旧的 `v6.0.10`；常用 / 打卡 / 雷切为 `@v4`，人脉为 `@v6` |
-| `actions/setup-node` | `949feb2413d6458794dcd2491c4babbbce0c15c1` | `v7.1.0` | 闪卡已用（注：闪卡原注释误写 `v7.0.0`）；拾遗 / 管家 / 考试 `82076278` 实为 `v7.0.0`；常用 / 打卡 / 雷切为 `@v4`，人脉为 `@v7` |
-| `actions/upload-artifact` | `043fb46d1a93c77aae656e7c1c64a875d1fc6a0a` | `v7.0.1` | 管家已用；常用 / 雷切为 `@v4`，人脉为 `@v7` |
+| `pnpm/action-setup` | `73e46992e05b19abd31f2f3c20e0e7370d762115` | `v6.1.1`（原生支持 pnpm v12） | 考试 / 闪卡已用；管家 `0977fd99` 实际为较旧的 `v6.0.10`；常用 / 打卡 / 雷切为 `@v4`，人脉为 `@v6` |
+| `actions/setup-node` | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` | `v7.2.0` | 闪卡已用（注：闪卡原注释误写 `v7.0.0`）；拾遗 / 管家 / 考试 `82076278` 实为 `v7.0.0`；常用 / 打卡 / 雷切为 `@v4`，人脉为 `@v7` |
+| `actions/upload-artifact` | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | `v7.0.2` | 管家已用；常用 / 雷切为 `@v4`，人脉为 `@v7` |
 | `ncipollo/release-action` | `339a81892b84b4eeb0f6e744e4574d79d0d9b8dd` | `v1.21.0` | 管家 / 考试 / 闪卡已用；**统一替代** 常用 / 打卡 / 拾遗 / 雷切 / 人脉的浮动 `softprops/action-gh-release@v2` |
 | `browser-actions/setup-chrome` | `48ad923757ca74d66703209fe939badbdf80f2f4` | `v2.2.0` | 替代人脉浮动 `@v2` |
+
+> 2026-12-29（Wave 1b）：本表已吸收 Dependabot PR #1 的 3 个 GH Actions SHA 更新（`pnpm/action-setup` v6.1.1、`actions/setup-node` v7.2.0、`actions/upload-artifact` v7.0.2）；`reusable-plugin-ci.yml` / `reusable-plugin-release.yml` 全部同步。
 
 > 统一规范：`runs-on: ubuntu-24.04`、`node-version` 默认 `"24"`、`pnpm` 版本唯一来源为调用仓 `package.json` 的 `packageManager` 字段（`run_install: false`，不重复写死版本号）。
 
@@ -41,6 +43,12 @@
 > **重要提醒**：`uses: xiaolv-suite/.github/.github/workflows/...@main` 的调用方**只能**在 workflow YAML 中传递静态可信命令字符串，严禁将 PR 标题/分支名等不可信输入拼进 `check-command` / `build-command` / `verify-commands`。
 
 ---
+
+### 2.1 内置离线兼容入口（Wave 1b，0 新 input）
+
+- `reusable-plugin-ci.yml` 的 `level-1-fast` 在 `Extra fast gates` 后自动检测并运行 `scripts/check-redlines.mjs`（兼容 `.cjs`/`.js` 同名脚本；存在即跑，缺失仅 `::notice::` 跳过，不阻断旧调用方）。
+- `reusable-plugin-ci.yml` 的 `level-2-full` 在 `Build` 后自动检测 `scripts/bazaar-release-preflight.mjs`：仅当脚本支持 `--stage-json` 且 `Build` 产出 `package.zip` 时，以本地空 stage 快照（`{"repos":[]}`，零网络请求）运行离线结构/清单/zip 预检（tag 取 `plugin.json` 当前版本）；缺失脚本/旧版脚本/未产出 `package.zip` 仅 `::notice::` 跳过。Release 模板的在线 stage 硬门禁保持不变。
+- `workflow_call` inputs 数量保持不变（CI 23/25、Release 22/25）；`report-only` 灰度仍由 job 级 `continue-on-error` 统一软失败；无需修改任何旧 caller。
 
 ## 3. 八大插件仓接入参数映射表
 
