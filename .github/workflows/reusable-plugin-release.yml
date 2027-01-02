@@ -20,7 +20,7 @@
 # - Uses SHA-pinned ncipollo/release-action (replaces softprops/action-gh-release).
 # - All actions are pinned to verified 40-char commit SHAs; runner pinned to ubuntu-24.04.
 # - All workflow_call inputs passed via env: (never interpolated directly inside run:).
-# - Input count <= 25 (GitHub Actions workflow_call hard limit); currently 22.
+# - Input count <= 25 (GitHub Actions workflow_call hard limit); currently 23.
 # - Supports optional dry-run rehearsal mode (workflow_dispatch without tag/Release).
 name: Reusable Plugin Release
 
@@ -110,10 +110,15 @@ on:
         type: boolean
         default: true
       verify-archive-layout:
-        description: "Verify package.zip is non-empty, contains root plugin.json + index.js, and rejects asset/ or dotfiles."
+        description: "Verify package.zip is non-empty, contains root plugin.json + index.js, rejects dotfiles, and rejects asset/ unless allow-asset-dir is true."
         required: false
         type: boolean
         default: true
+      allow-asset-dir:
+        description: "When verify-archive-layout is true, allow a top-level asset/ directory in package.zip (dot-prefixed entries remain rejected). Default false for backward compatibility."
+        required: false
+        type: boolean
+        default: false
       release-notes-mode:
         description: "Release notes mode: generated | script | changelog | summary."
         required: false
@@ -322,13 +327,17 @@ jobs:
       - name: Verify release archive layout
         if: inputs.verify-archive-layout
         shell: bash
+        env:
+          ALLOW_ASSET_DIR: ${{ inputs.allow-asset-dir }}
         run: |
           set -euo pipefail
           entries="$(unzip -Z1 package.zip)"
           grep -qx 'plugin.json' <<< "$entries" || { echo "::error::package.zip missing root plugin.json"; exit 1; }
           grep -qx 'index.js' <<< "$entries" || { echo "::error::package.zip missing root index.js"; exit 1; }
-          if grep -q '^asset/' <<< "$entries"; then
-            echo "::error::Unexpected asset/ directory in package.zip"
+          if [[ "$ALLOW_ASSET_DIR" == "true" ]]; then
+            echo "::notice::asset/ directory allowed in package.zip (allow-asset-dir=true)."
+          elif grep -q '^asset/' <<< "$entries"; then
+            echo "::error::Unexpected asset/ directory in package.zip (set allow-asset-dir: true to allow a top-level asset/ directory)"
             exit 1
           fi
           if grep -qE '(^|/)\.' <<< "$entries"; then

@@ -36,7 +36,7 @@
 | 自定义 Secrets | **零** | **零**（仅使用宿主注入的 `github.token`） |
 | `persist-credentials` | `false` | `false`（`fetch-depth: 0` 已包含 `origin/main` 与标签引用，祖先校验无需留存凭据） |
 | 注入防护 | 所有 `inputs.*` 经 `env:` 传入，绝不直接插值进 `run:` | 同左；`browser-env-var` 校验 `^[A-Z_][A-Z0-9_]*$` |
-| `workflow_call` 输入上限 | **23 / 25** | **22 / 25** |
+| `workflow_call` 输入上限 | **23 / 25** | **23 / 25** |
 | 思源集市硬门禁 | — | **无跳过开关**，无条件执行 `node scripts/bazaar-release-preflight.mjs` |
 | Tag 版本硬校验 | — | 仅允许三段 `^v[0-9]+\.[0-9]+\.[0-9]+$`，拒绝四段如 `v2026.12.34.1` |
 
@@ -48,7 +48,7 @@
 
 - `reusable-plugin-ci.yml` 的 `level-1-fast` 在 `Extra fast gates` 后自动检测并运行 `scripts/check-redlines.mjs`（兼容 `.cjs`/`.js` 同名脚本；存在即跑，缺失仅 `::notice::` 跳过，不阻断旧调用方）。
 - `reusable-plugin-ci.yml` 的 `level-2-full` 在 `Build` 后自动检测 `scripts/bazaar-release-preflight.mjs`：仅当脚本支持 `--stage-json` 且 `Build` 产出 `package.zip` 时，以本地空 stage 快照（`{"repos":[]}`，零网络请求）运行离线结构/清单/zip 预检（tag 取 `plugin.json` 当前版本）；缺失脚本/旧版脚本/未产出 `package.zip` 仅 `::notice::` 跳过。Release 模板的在线 stage 硬门禁保持不变。
-- `workflow_call` inputs 数量保持不变（CI 23/25、Release 22/25）；`report-only` 灰度仍由 job 级 `continue-on-error` 统一软失败；无需修改任何旧 caller。
+- `workflow_call` inputs 数量在 Wave 1b 保持不变（CI 23/25、Release 22/25；O1 的 `allow-asset-dir` 合入后 Release 为 23/25）；`report-only` 灰度仍由 job 级 `continue-on-error` 统一软失败；无需修改任何旧 caller。
 
 ## 3. 八大插件仓接入参数映射表
 
@@ -137,7 +137,7 @@ jobs:
 
 ### 3.4 `dry-run` 无升版演练用法与 2026-12-23 模板修复说明
 
-针对 `2026.12.37` 发版前预演，本模板已合入 4 项修复（`fix/wp08-release-template-gaps`，`inputs` 21 → **22/25**）：
+针对 `2026.12.37` 发版前预演，本模板已合入 4 项修复（`fix/wp08-release-template-gaps`，`inputs` 21 → **22/25**；O1 的 `allow-asset-dir` 合入后为 **23/25**）：
 1. **post-verify 校验和保证（0 新 input）**：在 `post-verify-commands` 后、`Verify release provenance` 与 `Prepare release asset list` 前复核/刷新 sidecar——`run-provenance: true` 或 `checksum-mode: skip` 时只校验不覆盖（防静默篡改）；`sidecar` / `sha256sums` / `bare-hex` 按原格式重写并打印日志（解决雷切 `repro:audit` 双次构建覆盖 `package.zip`）。
 2. **`dry-run: boolean`（默认 `false`）**：通过 `workflow_dispatch` 触发并传 `dry-run: true`，即可在不升版、不打 tag、不建 Release 下跑完构建/产包结构/校验和/预算/验证/provenance 校验，并把 `package.zip` + sidecar（及可选 `release-provenance.json` / `release-notes.md`）作为 `release-dry-run-artifacts` 上传（保留 7 天）：
    - `bazaar-release-preflight.mjs` 正式 tag 模式**完全不动（硬门禁）**；仅 `dry-run: true` 时传当前清单版本 `--tag v<version>` 且只放行唯一码 `bazaar-version-not-greater`，其它任一 `bazaar-*` 问题仍 fail。
@@ -172,7 +172,13 @@ jobs:
 > **防再犯规则（2026-12-23 管家 run `51295027502` 实测）**：
 > - `reusable-plugin-release.yml` 自身已声明 `concurrency: group: release-${{ github.ref }}`（`cancel-in-progress: false`）；调用方（caller）**严禁**在顶层复制同组 `concurrency` 块，否则 GitHub Actions 启动即死锁取消（0 jobs）。
 > - 后续 7 仓迁移时一律删除原 `release.yml` 的顶层 `concurrency` 块（如 `小驴雷切` 同步改 `tests/host/ci-gate-consistency.test.cjs` 改为断言模板/无同组重复声明，避免 caller 复制）。
-> - 若某插件运行期需保留 `asset/`（如 `siyuan-home` 的 `src/core/pinyin.ts` 加载 `asset/pinyin-dict.json`），caller 传 `verify-archive-layout: false`（`bazaar-release-preflight.mjs` 仍无条件强检根文件与 dotfiles）。
+> - 若某插件运行期需保留 `asset/`（如 `siyuan-home` 的 `src/core/pinyin.ts` 加载 `asset/pinyin-dict.json`），caller 用 `verify-archive-layout: true` + `allow-asset-dir: true`（推荐；`dot` 条目仍一律拒绝，`bazaar-release-preflight.mjs` 仍无条件强检根文件与 dotfiles）；旧模板未升级前可临时 `verify-archive-layout: false`。
+
+### 3.5 `allow-asset-dir`（O1 方案 A，2027-01-02 孙堃批准）
+
+- **背景**：`common` / `contacts` / `exam` / `home` / `speed` 5 仓发行包顶层含 `asset/`（如 home 的 `asset/pinyin-dict.json`），模板原先 `verify-archive-layout` 写死拒绝 `asset/`，导致 5 仓只能把整步设为 `false`。实测 v2027.1.0 这 5 仓 Release zip 仅多 `asset/`、0 个 dot 条目，`bazaar-release-preflight.mjs` 也不拒绝 `asset/`。孙堃批准方案 A（根仓 msg#24449）。
+- **模板改动（1 个新 input，Release 22→23/25，默认 `false` 向后兼容）**：仅当 `verify-archive-layout: true` 且 `allow-asset-dir: true` 时放行顶层 `asset/` 目录；dot-prefixed 条目仍一律拒绝，根 `plugin.json` / `index.js` 检查与 bazaar 硬门禁不变。
+- **5 仓 caller 迁移**：`release.yml` 改为 `verify-archive-layout: true` + `allow-asset-dir: true`（先合模板 PR，再合 caller PR，避免空窗）。
 
 推荐切换顺序：① 本仓模板 PR 合并 → ② `siyuan-home` 试点 `workflow_dispatch dry-run: true` → ③ Wave 1 `lv-cards`（1 测试）→ `exam`（等 `fix/exam-dialog-focus-timer` 收口后）→ `glean` → ④ Wave 2 `checkin` → `common` → ⑤ Wave 3 `contacts`（1 测试）→ `speed-switch`（8 host 测试）→ ⑥ 正式 `2026.12.37` 升版、`release.py bazaar-check/tag` 与回写 `release-manifest.json`。
 
